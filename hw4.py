@@ -111,7 +111,7 @@ def chunk_document(file_name: str, html: str) -> list[Document]:
     low=(html or '').lower(); dtype='earnings_call' if ('earnings call' in low or 'earnings conference' in low) else ('research_report' if 'research report' in low or 'equity research' in low or 'results review' in low else 'annual_report')
     _KNOWN_COMPANIES.add(company)
     meta={'source':file_name,'company':company,'fiscal_year':year,'doc_type':dtype}
-    # Keep each HTML table intact in its own chunk; its caption and row labels are retrieval cues.
+    # Add table captions and labeled rows as units before packing them into size-limited chunks.
     units=[]
     for tbl in p.tables:
         units.extend(_table_lines(tbl))
@@ -120,7 +120,8 @@ def chunk_document(file_name: str, html: str) -> list[Document]:
     out=[]; buf=''
     for unit in units:
         while len(unit)>MAX_CHUNK_CHARS:
-            cut=unit.rfind(' ',0,MAX_CHUNK_CHARS+1) or MAX_CHUNK_CHARS
+            cut=unit.rfind(' ',0,MAX_CHUNK_CHARS+1)
+            if cut <= 0: cut=MAX_CHUNK_CHARS
             out.append(Document(page_content=unit[:cut],metadata=dict(meta))); unit=unit[cut:].lstrip()
         if buf and len(buf)+1+len(unit)>MAX_CHUNK_CHARS:
             out.append(Document(page_content=buf,metadata=dict(meta))); buf=''

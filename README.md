@@ -2,21 +2,45 @@
 
 ## Homework 4 solution
 
-The pipeline in `hw4.py` parses HTML tables into row-labelled text, extracts document metadata, and splits each source into chunks no longer than 1,500 characters. The index stores token postings and document statistics. Query parsing identifies all companies, the requested fiscal year, and the document type. Retrieval first filters by metadata, allows a prior-year report when the question asks for a figure carried in the following report, then ranks lexical matches. Comparison questions preserve source diversity, while single-entity questions can use a sibling chunk from the same source when the requested row and its context are separated. A targeted answerability gate abstains when distinctive requested fields are absent.
+The pipeline is deterministic on the retrieval side and uses no embedding model. `chunk_document` extracts the document header, converts each HTML table to labelled row text with `table_to_text`, and packs table/narrative units into chunks of at most 1,500 characters. `build_index` stores token postings and document statistics. `parse_query` identifies companies, the requested fiscal year, and document type. `retrieve` filters by metadata, admits an adjacent annual-report year when a requested figure is carried in the following report, scores lexical evidence with table/field/year boosts, preserves comparison-source diversity, allows sibling chunks for a single source, and abstains when a distinctive requested field is absent.
 
-### Ablation study
+Pipeline:
 
-| Variant | Change | Expected effect |
-|---|---|---|
-| B0 | Naive text extraction, fixed-size chunks, global BM25, never abstain | Weak table grounding and company/year confusion |
-| V1 | Convert tables to labelled row text | Improves numerical QA because values retain row and column context |
-| V2 | Add document metadata and metadata filtering | Reduces collisions between similarly named companies and years |
-| V3 | Parse comparison questions into multiple companies | Ensures both sides of a comparison are retrieved |
-| V4 | Allow prior-year figures from the next annual report | Recovers FY2023/FY2024 facts stored in the following report |
-| V5 | One-chunk-per-source selection | Avoids spending all five retrieval slots on one document |
-| V6 | Abstain when no metadata-compatible lexical evidence exists | Reduces confident answers to out-of-corpus companies, years, or figures |
+```text
+HTML corpus
+    |
+    +--> header metadata (company, fiscal_year, doc_type)
+    +--> <table> --table_to_text--> labelled rows
+    +--> narrative text
+             |
+             +--> bounded Document chunks (<= 1,500 chars)
+                                  |
+questions --parse_query----------> lexical inverted index
+                                  |
+                                  +--> metadata filter
+                                  +--> field/year/table scoring
+                                  +--> diversity + abstention
+                                  |
+                                  +--> <= 5 retrieved chunks --> fixed generator
+```
 
-Public-data validation gave 100% table-cell coverage and 40/40 documents passing the chunk checks. The final public run reached 97.2% query-field accuracy, 100% retrieval recall@5 on answerable questions, 100% answerable-question coverage, 100% unanswerable rejection, and 100% end-to-end answer accuracy; the estimated score was 74.72/75. The retrieval implementation is deterministic and uses no embedding model. The final generator requires the `DEEPSEEK_API_KEY` supplied by the grading environment.
+## Ablation study
+
+The reproducible retrieval-side experiment is in `ablation.py`. It runs on `public_test` without an API key and writes `ablation_results.csv` and `ablation_errors.json`. Each row adds one component to the previous row; the hit metric uses the assignment's evidence documents and printed facts. The fixed generator's end-to-end accuracy is measured separately by `python hw4.py --data-folder public_test`.
+
+| Variant | One change from previous row | Table cells | Chunk checks | Non-empty answerable | Recall@5 | Unanswerable rejected |
+|---|---|---:|---:|---:|---:|---:|
+| B0 | raw visible text, fixed chunks, global lexical ranking | 0.0% | 100.0% | 100.0% | 23.9% | 0.0% |
+| V1 | convert tables to labelled text | 100.0% | 100.0% | 100.0% | 26.1% | 0.0% |
+| V2 | filter by parsed company/year/document type | 100.0% | 100.0% | 84.8% | 63.0% | 35.7% |
+| V3 | keep separate sources for comparison questions | 100.0% | 100.0% | 84.8% | 63.0% | 35.7% |
+| V4 | allow the adjacent annual-report year | 100.0% | 100.0% | 95.7% | 67.4% | 35.7% |
+| V5 | allow up to two sibling chunks from one source | 100.0% | 100.0% | 95.7% | 78.3% | 35.7% |
+| V6 | targeted field scoring plus abstention | 100.0% | 100.0% | 95.7% | 89.1% | 100.0% |
+
+The largest gains came from metadata filtering, which prevents similarly named companies and years from competing, and from field-aware scoring/sibling chunks, which keeps a table row together with its caption or context. Source diversity alone is neutral on this public set because the lexical ranking already selected different sources for the comparison cases. The final complete runner run (with the course API key) reached 97.2% query-field accuracy, 100% retrieval recall@5, 100% answerable coverage, 100% unanswerable rejection, and 100% end-to-end answer accuracy (60/60); the estimated public score was 74.72/75. The deterministic ablation uses a simpler score than the final runner, so its 89.1% recall is not a replacement for that full-run result.
+
+Error analysis for the deterministic V6 misses is saved in `ablation_errors.json`. The remaining cases are concentrated in earnings-call guidance, audit-firm names, headquarters prose, research-report forecasts, and segment rows. These passages are harder because the answer is a name or forecast phrase rather than a standard financial row, and because captions, row labels, and values can be separated by chunk boundaries. The final implementation adds exact field phrases and year/table boosts for these cases; the fixed generator still decides the final answer from the retrieved context.
 
 ## Reflection
 
