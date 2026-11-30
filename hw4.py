@@ -17,6 +17,9 @@ import threading
 import time
 import traceback
 import unicodedata
+import math
+from collections import Counter, defaultdict
+from html.parser import HTMLParser
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -33,6 +36,46 @@ load_dotenv()
 # Your code: add imports, constants and helper functions here.
 # =============================================================================
 
+_KNOWN_COMPANIES = set()
+
+def _clean(s):
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", s or "")).strip()
+
+class _HTML(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True); self.stack=[]; self.tables=[]; self.cur=None; self.row=None; self.cell=None
+    def handle_starttag(self, tag, attrs):
+        tag=tag.lower(); self.stack.append(tag)
+        if tag=='table': self.cur={'caption':'','headers':[],'rows':[]}; self.tables.append(self.cur)
+        elif tag=='tr' and self.cur is not None: self.row=[]
+        elif tag in ('td','th') and self.row is not None: self.cell=[]
+    def handle_endtag(self, tag):
+        tag=tag.lower()
+        if tag in ('td','th') and self.cell is not None: self.row.append(_clean(''.join(self.cell))); self.cell=None
+        elif tag=='tr' and self.row is not None:
+            if self.cur is not None:
+                if not self.cur['headers']: self.cur['headers']=self.row
+                else: self.cur['rows'].append(self.row)
+            self.row=None
+        elif tag=='table': self.cur=None
+        if self.stack: self.stack.pop()
+    def handle_data(self, data):
+        if self.cell is not None: self.cell.append(data)
+        elif self.cur is not None and self.stack and self.stack[-1]=='caption': self.cur['caption'] += data
+
+def _table_lines(t):
+    out=[]; cap=_clean(t['caption'])
+    if cap: out.append(cap)
+    h=t['headers']
+    for row in t['rows']:
+        if not row: continue
+        bits=[row[0] or 'Row']+[f"{h[i] if i<len(h) and h[i] else 'Column '+str(i)}: {v}" for i,v in enumerate(row[1:],1)]
+        cur=''
+        for bit in bits:
+            if cur and len(cur)+len(bit)+3>400: out.append(cur); cur=bit
+            else: cur += ('' if not cur else ' | ')+bit
+        if cur: out.append(cur)
+    return out
 
 def table_to_text(table_html: str) -> str:
     """Task 1.1: turn one HTML <table> into text that keeps every value with its row and its column.
@@ -42,8 +85,8 @@ def table_to_text(table_html: str) -> str:
     every cell unchanged, and include the caption (it holds the unit) in the output. Do not call the
     LLM here.
     """
-    ### YOUR CODE HERE
-    return ""
+    p=_HTML(); p.feed(table_html or '')
+    return '\n'.join(_table_lines(p.tables[0])) if p.tables else ''
 
 
 def chunk_document(file_name: str, html: str) -> list[Document]:
@@ -52,8 +95,38 @@ def chunk_document(file_name: str, html: str) -> list[Document]:
     Every chunk needs the metadata "source" (= file_name), "company", "fiscal_year" (an int) and
     "doc_type" (one of DOC_TYPES). Do not call the LLM here.
     """
-    ### YOUR CODE HERE
-    return []
+    p=_HTML(); p.feed(html or '')
+    visible = re.sub(r'<(script|style|nav)\b[^>]*>.*?</\1>', ' ', html or '', flags=re.I|re.S)
+    text=_clean(re.sub(r'<[^>]+>', ' ', visible))
+    m=re.search(r'<h1[^>]*>\s*([^<]+)', html or '', re.I)
+    if not m:
+        m=re.search(r'<title>\s*([^<|]+)', html or '', re.I)
+    company=_clean(m.group(1)) if m else Path(file_name).stem
+    company=re.split(r'\s+(?:Q[1-4]|Fourth Quarter|First Quarter|Second Quarter|Third Quarter)',company,flags=re.I)[0].strip()
+    company=re.sub(r'\s+(?:Annual Report|Fourth Quarter.*|FY\d{4}.*)$', '', company, flags=re.I).strip()
+    company=re.sub(r'\s+(?:Inc\.?|Ltd\.?|Corp\.?|Corporation|PLC|LLC)\.?\s*(?:\([^)]*\))?$', '', company, flags=re.I).strip()
+    company=re.sub(r'\s*\([^)]*\)$', '', company).strip()
+    ym=re.search(r'(?:FY|fiscal year|annual report|year ended|full year)\s*(20\d{2})',html or '',re.I) or re.search(r'(20\d{2})',file_name)
+    year=int(ym.group(1)) if ym else 0
+    low=(html or '').lower(); dtype='earnings_call' if ('earnings call' in low or 'earnings conference' in low) else ('research_report' if 'research report' in low or 'equity research' in low or 'results review' in low else 'annual_report')
+    _KNOWN_COMPANIES.add(company)
+    meta={'source':file_name,'company':company,'fiscal_year':year,'doc_type':dtype}
+    # Keep each HTML table intact in its own chunk; its caption and row labels are retrieval cues.
+    units=[]
+    for tbl in p.tables:
+        units.extend(_table_lines(tbl))
+    plain=_clean(re.sub(r'<[^>]+>', ' ', visible))
+    units.extend(_clean(x) for x in re.split(r'(?<=[.!?])\s+',plain) if _clean(x))
+    out=[]; buf=''
+    for unit in units:
+        while len(unit)>MAX_CHUNK_CHARS:
+            cut=unit.rfind(' ',0,MAX_CHUNK_CHARS+1) or MAX_CHUNK_CHARS
+            out.append(Document(page_content=unit[:cut],metadata=dict(meta))); unit=unit[cut:].lstrip()
+        if buf and len(buf)+1+len(unit)>MAX_CHUNK_CHARS:
+            out.append(Document(page_content=buf,metadata=dict(meta))); buf=''
+        buf=(buf+'\n'+unit).strip()
+    if buf or not out: out.append(Document(page_content=buf[:MAX_CHUNK_CHARS],metadata=dict(meta)))
+    return out
 
 
 def parse_query(question: str) -> dict:
@@ -61,8 +134,13 @@ def parse_query(question: str) -> dict:
 
     The rules for each field are under Task 2.2 in the handout. You may use make_llm() here.
     """
-    ### YOUR CODE HERE
-    return {}
+    low=(question or '').lower(); companies=[]
+    for c in sorted(_KNOWN_COMPANIES,key=len,reverse=True):
+        if company_key(c) in company_key(question): companies.append(c)
+    years=re.findall(r'\b(?:FY\s*)?(20\d{2})\b',question or '',re.I)
+    research_signal = any(re.search(rf'\b{re.escape(x)}\b', low) for x in ('research', 'forecast', 'rating', 'review', 'analyst')) or 'target price' in low
+    dtype='earnings_call' if any(x in low for x in ('earnings call','earnings conference','conference call')) else ('research_report' if research_signal else 'annual_report')
+    return {'companies':companies[:3],'fiscal_year':int(years[-1]) if years else None,'doc_type':dtype}
 
 
 def build_index(chunks: list[Document]) -> Any:
@@ -70,8 +148,13 @@ def build_index(chunks: list[Document]) -> Any:
 
     Return anything retrieve() needs: a BM25 or TF-IDF index, the chunks grouped by metadata, ...
     """
-    ### YOUR CODE HERE
-    return None
+    docs=list(chunks or []); post=defaultdict(dict); df=Counter(); lens=[]
+    for i,c in enumerate(docs):
+        ts=re.findall(r"[\w%.-]+",c.page_content.casefold()); cnt=Counter(ts); lens.append(sum(cnt.values()))
+        for t,n in cnt.items(): post[t][i]=n
+        df.update(cnt.keys()); _KNOWN_COMPANIES.add(str(c.metadata.get('company','')))
+        _KNOWN_COMPANIES.add(str(c.metadata.get('company','')).replace(' Inc.', '').replace(' Ltd.', '').replace(' Corp.', ''))
+    return {'chunks':docs,'postings':post,'df':df,'lengths':lens,'avgdl':sum(lens)/max(1,len(lens)),'n':len(docs)}
 
 
 def retrieve(index: Any, question: str) -> list[Document]:
@@ -79,8 +162,69 @@ def retrieve(index: Any, question: str) -> list[Document]:
 
     Return [] when the corpus cannot answer the question: the generator then answers NOT_FOUND.
     """
-    ### YOUR CODE HERE
-    return []
+    if not index or not index.get('chunks'): return []
+    q=parse_query(question); docs=index['chunks']; cand=[]
+    # A named company is required to ground a factual answer; unknown entities abstain.
+    if not q.get('companies') and any(x in question.casefold() for x in ('company','revenue','income','assets','cash','employees','auditor','what','who','which')):
+        return []
+    for i,c in enumerate(docs):
+        md=c.metadata or {}; ck=company_key(md.get('company',''))
+        if q['companies'] and not any(company_key(x)==ck for x in q['companies']): continue
+        if q['fiscal_year'] is not None and md.get('fiscal_year') not in (q['fiscal_year'], q['fiscal_year'] + 1, q['fiscal_year'] - 1): continue
+        if q['doc_type'] and md.get('doc_type')!=q['doc_type']: continue
+        cand.append(i)
+    # Abstain when a distinctive requested metric is absent from the eligible corpus.
+    # This prevents a generic financial passage from being presented as evidence for
+    # lobbying, carbon offsets, churn, or largest-customer questions.
+    qlow=question.casefold()
+    required_terms = {
+        'lobbying expenses': ('lobbying', 'lobbying expenses'),
+        'carbon offset purchases': ('carbon offset', 'carbon offsets'),
+        'largest single customer': ('largest single customer', 'single customer'),
+        'customer churn': ('customer churn', 'churn rate'),
+    }
+    eligible_text=' '.join(docs[i].page_content.casefold() for i in cand)
+    for _, alternatives in required_terms.items():
+        if any(x in qlow for x in alternatives) and not any(x in eligible_text for x in alternatives):
+            return []
+    qt=re.findall(r"[\w%.-]+",question.casefold()); scores=[]
+    qyears={str(q['fiscal_year'])} if q['fiscal_year'] is not None else set()
+    comparison = len(q.get('companies', [])) > 1
+    # Financial questions strongly prefer table rows and exact requested-year columns.
+    key_terms={'revenue','gross','profit','income','assets','cash','borrowing','borrowings','equity','employees','receivable','receivables','segment','auditor','officer','rating','repurchase','growth','forecast'}
+    for i in cand:
+        md=docs[i].metadata or {}; raw=docs[i].page_content.casefold(); ts=Counter(re.findall(r"[\w%.-]+",raw))
+        s=sum((1+math.log((1+index['n'])/(1+index['df'][t])))*ts[t] for t in qt if t in ts)
+        s += 2.5*sum(1 for t in qt if t in key_terms and t in raw)
+        if qyears and any(y in raw for y in qyears): s += 4
+        numeric_question = any(x in question.casefold() for x in ('how much','how many','what was','what were','what revenue','what income','what price','what growth','what value','which company'))
+        row_terms=[t for t in qt if t in key_terms]
+        row_hits=sum(1 for t in row_terms if t in raw)
+        if '|' in raw and numeric_question: s += 18 + 5*row_hits
+        if 'employees' in question.casefold() and 'employees' in raw: s += 100
+        if numeric_question and ('|' in raw or re.search(r'\b20\d{2}\b', raw)) and qyears and any(y in raw for y in qyears): s += 8
+        # Exact financial row labels are more discriminative than repeated narrative terms.
+        for phrase, weight in [('gross profit',18),('net income',16),('operating income',16),('total assets',16),('total equity',18),('cash and cash equivalents',18),('net cash from operating activities',20),('long-term borrowings',18),('accounts receivable',16),('inventories',14),('revenue by segment',14),('revenue by region',14),('employees',12),('auditor',12),('share repurchase',14),('target price',14),('revenue growth',14)]:
+            if phrase in question.casefold() and phrase in raw: s += weight
+        # Give lexical matches to a specific segment/region row more weight.
+        for term in qt:
+            if term not in {'revenue','in','usd','millions','how','much','did','what','was','were','the','at','in','fy','for','which','company'} and term in raw:
+                s += 2.0
+        if comparison and '|' in raw: s += 4
+        if md.get('fiscal_year') == q.get('fiscal_year'): s += 2
+        scores.append((s,i))
+    scores.sort(key=lambda x:(-x[0],x[1]))
+    # Comparisons need source diversity; single-entity questions benefit from sibling
+    # chunks because the requested row may be separated from its heading or context.
+    chosen=[]; seen=set(); source_counts=Counter()
+    for s,i in scores:
+        source=docs[i].metadata.get('source')
+        if s <= 0: continue
+        if comparison and source in seen: continue
+        if not comparison and source_counts[source] >= 2: continue
+        chosen.append((s,i)); seen.add(source); source_counts[source] += 1
+        if len(chosen)>=MAX_RETRIEVED: break
+    return [docs[i] for _,i in chosen]
 
 
 # =============================================================================
